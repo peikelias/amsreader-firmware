@@ -397,7 +397,7 @@
             </div>
             <div class="my-1">
                 <label><input type="checkbox" name="pe" value="true" bind:checked={configuration.p.e} class="rounded mb-1"/> {translations.conf?.price?.enabled ?? "Enabled"}</label>
-                {#if configuration.p.e && sysinfo.chip != 'esp8266' && configuration.p.t}
+                {#if configuration.p.e && sysinfo.chip != 'esp8266'}
                 <input name="pt" type="hidden" bind:value={configuration.p.t}/>
                 <br/><input type="password" class="in-s" maxlength="36" autocomplete="new-password" placeholder="ENTSO-E API key" bind:value={configuration.p.t}/>
                 {/if}
