@@ -99,7 +99,14 @@ bool AmsConfiguration::setNetworkConfig(NetworkConfig& config) {
 	NetworkConfig existing;
 	if(config.sleep > 2) config.sleep = 1;
 	if(config.mode < 1 || config.mode > 4) config.mode = 1;
-	if(getNetworkConfig(existing)) {
+	bool hasExisting = getNetworkConfig(existing);
+	// Never store a new access point config without a usable WPA2 passphrase: the AP would be
+	// open, and the web interface does not ask for a login in AP mode. A config that is
+	// already stored that way is left alone, so its other fields can still be saved.
+	if(config.mode == 2 && !isValidApPsk(config.psk) && !(hasExisting && existing.mode == 2 && strcmp(config.psk, existing.psk) == 0)) {
+		return false;
+	}
+	if(hasExisting) {
 		networkChanged |= strcmp(config.ssid, existing.ssid) != 0;
 		networkChanged |= strcmp(config.psk, existing.psk) != 0;
 		networkChanged |= strcmp(config.ip, existing.ip) != 0;
@@ -130,6 +137,12 @@ bool AmsConfiguration::setNetworkConfig(NetworkConfig& config) {
 
 	EEPROM.put(CONFIG_NETWORK_START, config);
 	return networkChanged;
+}
+
+// WPA2 needs a passphrase of 8 to 63 characters
+bool AmsConfiguration::isValidApPsk(const char* psk) {
+	size_t len = strnlen(psk, sizeof(NetworkConfig::psk));
+	return len >= 8 && len < sizeof(NetworkConfig::psk);
 }
 
 void AmsConfiguration::clearNetworkConfig(NetworkConfig& config) {
@@ -602,7 +615,6 @@ bool AmsConfiguration::setNtpConfig(NtpConfig& config) {
 				ntpChanged = true;
 			}
 		}
-		ntpChanged |= config.dhcp != existing.dhcp;
 		ntpChanged |= strcmp(config.server, existing.server) != 0;
 		ntpChanged |= strcmp(config.timezone, existing.timezone) != 0;
 	} else {
@@ -626,7 +638,7 @@ void AmsConfiguration::ackNtpChange() {
 
 void AmsConfiguration::clearNtp(NtpConfig& config) {
 	config.enable = true;
-	config.dhcp = true;
+	config.unused = false;
 	strcpy_P(config.server, PSTR("pool.ntp.org"));
 	strcpy_P(config.timezone, PSTR("Europe/Oslo"));
 }
@@ -1263,7 +1275,7 @@ void AmsConfiguration::print(Print* debugger)
 				break;
 		}
 		debugger->printf_P(PSTR("SSID:                 '%s'\n"), network.ssid);
-		debugger->printf_P(PSTR("Psk:                  '%s'\n"), network.psk);
+		debugger->printf_P(PSTR("Psk:                  '%s'\n"), strlen(network.psk) > 0 ? "***" : "");
 		if(strlen(network.ip) > 0) {
 			debugger->printf_P(PSTR("IP:                   '%s'\n"), network.ip);
 			debugger->printf_P(PSTR("Gateway:              '%s'\n"), network.gateway);
@@ -1292,7 +1304,7 @@ void AmsConfiguration::print(Print* debugger)
 			debugger->printf_P(PSTR("Subscribe topic:      '%s'\n"), mqtt.subscribeTopic);
 			if (strlen(mqtt.username) > 0) {
 				debugger->printf_P(PSTR("Username:             '%s'\n"), mqtt.username);
-				debugger->printf_P(PSTR("Password:             '%s'\n"), mqtt.password);
+				debugger->printf_P(PSTR("Password:             '%s'\n"), strlen(mqtt.password) > 0 ? "***" : "");
 			}
 			debugger->printf_P(PSTR("Payload format:       %i\n"), mqtt.payloadFormat);
 			debugger->printf_P(PSTR("SSL:                  %s\n"), mqtt.ssl ? "Yes" : "No");
@@ -1313,7 +1325,7 @@ void AmsConfiguration::print(Print* debugger)
 		debugger->printf_P(PSTR("Security:             %i\n"), web.security);
 		if (web.security > 0) {
 			debugger->printf_P(PSTR("Username:             '%s'\n"), web.username);
-			debugger->printf_P(PSTR("Password:             '%s'\n"), web.password);
+			debugger->printf_P(PSTR("Password:             '%s'\n"), strlen(web.password) > 0 ? "***" : "");
 		}
 		debugger->println(F(""));
 		delay(10);
@@ -1394,7 +1406,6 @@ void AmsConfiguration::print(Print* debugger)
 		if(ntp.enable) {
 			debugger->printf_P(PSTR("Timezone:             %s\n"), ntp.timezone);
 			debugger->printf_P(PSTR("Server:               %s\n"), ntp.server);
-			debugger->printf_P(PSTR("DHCP:                 %s\n"), ntp.dhcp ? "Yes" : "No");
 		}
 		debugger->println(F(""));
 		delay(10);
@@ -1407,7 +1418,7 @@ void AmsConfiguration::print(Print* debugger)
 			debugger->println(F("--Price configuration--"));
 			debugger->printf_P(PSTR("Area:                 %s\n"), price.area);
 			debugger->printf_P(PSTR("Currency:             %s\n"), price.currency);
-			debugger->printf_P(PSTR("ENTSO-E Token:        %s\n"), price.entsoeToken);
+			debugger->printf_P(PSTR("ENTSO-E Token:        %s\n"), strlen(price.entsoeToken) > 0 ? "***" : "");
 			debugger->println(F(""));
 			delay(10);
 			debugger->flush();
@@ -1447,7 +1458,7 @@ void AmsConfiguration::print(Print* debugger)
 		debugger->printf_P(PSTR("Enabled:              %s\n"), zc.enabled ? "Yes" : "No");
 		if(zc.enabled) {
 			debugger->printf_P(PSTR("Base URL:            '%s'\n"), zc.baseUrl);
-			debugger->printf_P(PSTR("Token:               '%s'\n"), zc.token);
+			debugger->printf_P(PSTR("Token:               '%s'\n"), strlen(zc.token) > 0 ? "***" : "");
 		}
 		debugger->println(F(""));
 		delay(10);

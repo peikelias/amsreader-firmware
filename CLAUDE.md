@@ -71,6 +71,7 @@ test/
 scripts/
   addversion.py       — writes src/generated_version.h before compile
   generate_includes.py — embeds ui/dist + json templates as C PROGMEM arrays
+  check_app_size.py   — post-build: fails when firmware.bin exceeds the env's custom_max_app_size
 ```
 
 ## Architecture
@@ -112,11 +113,13 @@ If the dist directory is missing the script exits with an error instead of skipp
 `/configuration.json` and the MQTT `getconfig` reply are both produced by `AmsJsonGenerator::generateConfigurationJson()`, which emits section by section into a `JsonSink` (HTTP streams it with chunked transfer; MQTT collects it in a `BufferJsonSink`). There are no `conf_*.json` templates any more. A new config field has to be added in the generator (output), `AmsWebServer::handleSave()` (web form input), `JsonMqttHandler::handleConfigMessage()` (MQTT input, same short keys as the JSON output) and the UI.
 
 Commands arrive on the subscribe topic (`<publish topic>/command` when none is configured), as a plain string or `{"action":...}`. `AmsMqttHandler::handleCommand()` is shared by the JSON, Home Assistant and Raw handlers (Domoticz and Passthrough ignore incoming messages):
-- `fwupgrade` — optional `"version"` pins the target, otherwise the updater's next version
+- `fwupgrade` — upgrades to the updater's next version; an optional `"version"` pins the target, but only when destructive commands are allowed (otherwise the command is ignored)
 - `dayplot` / `monthplot` — publish plot JSON to `<publish topic>/dayplot|monthplot`
 - `reboot`, `factoryreset` — only when `MqttConfig.allowDestructiveCommands` is set (default off; `q.dc` in the config JSON); `factoryreset` also needs `"confirm":true`
 
-`JsonMqttHandler` additionally handles `{"action":"getconfig"}` (publishes to `<publish topic>/config`) and `{"action":"setconfig","config":{...}}`, which applies, calls `config->save()`, and reboots if network or web config changed. Both are ESP32-only.
+`JsonMqttHandler` additionally handles `{"action":"getconfig"}` (publishes to `<publish topic>/config`) and `{"action":"setconfig","config":{...}}`, which applies, calls `config->save()`, and reboots if network or web config changed. Both are ESP32-only. `setconfig` is a destructive command too (it can change web security, WiFi, MQTT and GPIO) and is ignored unless `allowDestructiveCommands` is set. `setconfig` never changes `q.dc` itself: the flag can only be turned on or off from the web UI, so `handleConfigMessage()` deliberately skips that one field.
+
+Ignored commands are logged as `Ignoring MQTT <command>: ...`. Incoming JSON is untrusted: ArduinoJson returns NULL for a value that is not a string, so read strings as `obj[key] | ""` before passing them to `strcmp`/`strlen`/`strlcpy`.
 
 The services array (HAN, MQTT, price, NTP, cloud, …) comes from `AmsJsonGenerator::generateServicesJson()` for both `sysinfo.json` and the MQTT services announcement, so the two cannot disagree.
 
@@ -219,6 +222,12 @@ Pushing a `vX.Y.Z` tag runs `.github/workflows/release.yml`; `vX.Y.Z-rcN` runs `
 ### ESP8266 vs ESP32 Differences
 
 `src/cloud/` (CloudConnector, ZmartCharge) is excluded from ESP8266 builds via `build_src_filter = -<cloud/>` — these use mbedTLS headers that don't exist on ESP8266. KmpTalker (Kamstrup protocol) is ESP32-only, requires precompiled `.a` in `precompiled/<env>/`. Configuration over MQTT (`getconfig`/`setconfig`) and `DnsGuard` are `#if defined(ESP32)` only.
+
+### Firmware Upgrade
+
+`AmsFirmwareUpdater` handles both the online upgrade (one 4 kB block per request from the hub, each checked against `x-Chunk-MD5`, the image against `x-MD5`) and the web upload (`AmsWebServer::firmwareUpload()`, which answers once from `firmwarePost()` after the whole file is received). Every write is bounds-checked against the update partition (ESP32) or the staging area (ESP8266: 1 MB at 0x100000, so it never overlaps the running sketch) and fails with `AMS_UPDATE_ERR_TOO_LARGE`. A new error code needs an entry under `errors.upgrade` in `localazy/source/en.json`.
+
+On ESP32, `relocateOrRepartitionIfNecessary()` migrates devices with the old 0x140000 app partitions to `AMS_PARTITION_APP_SIZE`, one step per boot (see the comment above it). Each new table is checked, written in one erase and one write, and read back; a failed write puts the original table back. Tables without a coredump partition (release zips up to early v2.2.x) are migrated too; they get a coredump partition at the end of the old LittleFS. A release whose ESP32-S2 image exceeds 0x140000 cannot reach a device that has not migrated yet. `env:esp8266` sets `custom_max_app_size = 0x100000`, the size of the staging area, so an ESP8266 image that could not be installed over the air fails the build. (2.6.2 was a transitional ESP32-S2 build without KMP and Zmart Charge that fitted 0x140000, to reach devices that had not migrated.)
 
 ### Positions Within a Local Day
 

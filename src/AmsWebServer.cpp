@@ -24,10 +24,14 @@
 #include "html/tariff_json.h"
 #include "html/firmware_html.h"
 
+// Same as WDT_TIMEOUT in AmsToMqttBridge.cpp, used to turn the watchdog back on after a failed firmware upload
+#define FIRMWARE_UPLOAD_WDT_TIMEOUT 120
+
 #if defined(ESP32)
 #include <esp_task_wdt.h>
 #include <esp_wifi.h>
 #include <esp32/clk.h>
+#include <lwip/sockets.h>
 #endif
 
 
@@ -245,8 +249,37 @@ void AmsWebServer::loop() {
 	}
 }
 
+// True when the request arrived on the device's own access point (setup mode or access point mode),
+// not over a station or Ethernet connection that may be up at the same time
+bool AmsWebServer::isAccessPointClient() {
+	if(WiFi.getMode() != WIFI_AP && WiFi.getMode() != WIFI_AP_STA)
+		return false;
+
+	#if defined(ESP32)
+	// The core listens on a dual-stack IPv6 socket and WiFiClient::localIP() misreads the IPv4-mapped address, so read it here
+	struct sockaddr_storage addr;
+	socklen_t len = sizeof(addr);
+	if(getsockname(server.client().fd(), (struct sockaddr*) &addr, &len) != 0)
+		return false;
+
+	uint32_t local = 0;
+	if(addr.ss_family == AF_INET) {
+		local = ((struct sockaddr_in*) &addr)->sin_addr.s_addr;
+	} else if(addr.ss_family == AF_INET6) {
+		static const uint8_t v4mapped[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF };
+		uint8_t* a6 = ((struct sockaddr_in6*) &addr)->sin6_addr.s6_addr;
+		if(memcmp(a6, v4mapped, sizeof(v4mapped)) != 0)
+			return false;
+		memcpy(&local, a6 + 12, 4);
+	}
+	return local != 0 && local == (uint32_t) WiFi.softAPIP();
+	#else
+	return server.client().localIP() == WiFi.softAPIP();
+	#endif
+}
+
 bool AmsWebServer::checkSecurity(byte level, bool send401) {
-	bool access = WiFi.getMode() == WIFI_AP || WiFi.getMode() == WIFI_AP_STA || webConfig.security < level;
+	bool access = webConfig.security < level || isAccessPointClient();
 	if(!access && webConfig.security >= level && server.hasHeader(HEADER_AUTHORIZATION)) {
 		String expectedAuth = String(webConfig.username) + ":" + String(webConfig.password);
 
@@ -264,7 +297,7 @@ bool AmsWebServer::checkSecurity(byte level, bool send401) {
 			#if defined(AMS_REMOTE_DEBUG)
 if (debugger->isActive(RemoteDebug::WARNING))
 #endif
-debugger->printf_P(PSTR("Unsuccessful login: '%s'\n"), providedPwd.c_str());
+debugger->printf_P(PSTR("Unsuccessful login\n"));
 		}
 	}
 
@@ -358,7 +391,7 @@ uint8_t AmsWebServer::computeServicesAggregate() {
 	{
 		NtpConfig ntp;
 		if(config->getNtpConfig(ntp) && ntp.enable) {
-			bump(time(nullptr) > FirmwareVersion::BuildEpoch ? 1 : 2);
+			bump(AmsJsonGenerator::ntpState());
 		}
 	}
 
@@ -1057,6 +1090,9 @@ void AmsWebServer::priceConfigJson() {
 }
 
 void AmsWebServer::translationsJson() {
+	if(!checkSecurity(2))
+		return;
+
 	if(!LittleFS.begin()) {
 		server.send_P(500, MIME_PLAIN, PSTR("500: Filesystem unavailable"));
 		return;
@@ -1068,6 +1104,17 @@ void AmsWebServer::translationsJson() {
 		if(config->getUiConfig(ui)) {
 			lang = String(ui.language);
 		}
+	}
+
+	// Only a short language code may become part of the file name
+	bool validLang = lang.length() <= 8;
+	for(uint8_t i = 0; validLang && i < lang.length(); i++) {
+		char c = lang.charAt(i);
+		validLang = isalnum(c) || c == '-' || c == '_';
+	}
+	if(!validLang) {
+		notFound();
+		return;
 	}
 
 	snprintf_P(buf, BUF_SIZE_COMMON, PSTR("/translations-%s.json"), lang.c_str());
@@ -1097,8 +1144,10 @@ void AmsWebServer::cloudkeyJson() {
 	if(!checkSecurity(1))
 		return;
 	#if defined(_CLOUDCONNECTOR_H)
-		if(cloud == NULL)
+		if(cloud == NULL) {
 			notFound();
+			return;
+		}
 
 		String seed = cloud->generateSeed();
 
@@ -1118,22 +1167,32 @@ void AmsWebServer::handleSave() {
 	if(!checkSecurity(1))
 		return;
 
-	#if defined(AMS_REMOTE_DEBUG)
-	if (debugger->isActive(RemoteDebug::DEBUG)) {
-	#endif
-		debugger->printf(PSTR("Received %d args for /save\n"), server.args());
-		for(uint8_t i = 0; i < server.args(); i++) {
-			bool secret = server.argName(i) == F("wgk") || server.argName(i) == F("wgp");
-			debugger->printf_P(PSTR(" %s: %s\n"), server.argName(i).c_str(), secret ? "***" : server.arg(i).c_str());
-		}
-	#if defined(AMS_REMOTE_DEBUG)
-	}
-	#endif
-
 	// NetworkConfig holds at most 63 PSK characters. A longer key (a 64 digit hex PSK)
 	// would be cut short and the device would drop off WiFi after the reboot, so refuse it.
 	if(server.arg(F("sp")).length() >= sizeof(NetworkConfig::psk) || server.arg(F("wp")).length() >= sizeof(NetworkConfig::psk)) {
 		snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON, "false", "WiFi password is too long", "false");
+		server.setContentLength(strlen(buf));
+		server.send(200, MIME_JSON, buf);
+		return;
+	}
+
+	// In access point mode the web interface does not ask for a login, so the AP must not be
+	// open. Shorter than 8 characters is not a valid WPA2 passphrase either.
+	bool apPskValid = true;
+	if(server.arg(F("s")) == F("true") && server.arg(F("sc")).toInt() == 2) {
+		apPskValid = AmsConfiguration::isValidApPsk(server.arg(F("sp")).c_str());
+	}
+	if(server.arg(F("w")) == F("true") && server.arg(F("nc")).toInt() == 2) {
+		String psk = server.arg(F("wp"));
+		if(psk.equals("***")) {
+			NetworkConfig existing;
+			config->getNetworkConfig(existing);
+			psk = existing.psk;
+		}
+		apPskValid &= AmsConfiguration::isValidApPsk(psk.c_str());
+	}
+	if(!apPskValid) {
+		snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON, "false", "Access point password must be at least 8 characters", "false");
 		server.setContentLength(strlen(buf));
 		server.send(200, MIME_JSON, buf);
 		return;
@@ -1252,7 +1311,9 @@ void AmsWebServer::handleSave() {
 
 		if(server.hasArg(F("me")) && server.arg(F("me")) == F("true")) {
 			String encryptionKeyHex = server.arg(F("mek"));
-			if(!encryptionKeyHex.isEmpty()) {
+			if(encryptionKeyHex.equals("***")) {
+				// Masked placeholder from the UI: keep the stored key
+			} else if(!encryptionKeyHex.isEmpty()) {
 				encryptionKeyHex.replace(F("0x"), F(""));
 				if(encryptionKeyHex.length() == sizeof(meterConfig.encryptionKey) * 2) {
 					fromHex(meterConfig.encryptionKey, encryptionKeyHex, sizeof(meterConfig.encryptionKey));
@@ -1262,7 +1323,9 @@ void AmsWebServer::handleSave() {
 			}
 
 			String authenticationKeyHex = server.arg(F("mea"));
-			if(!authenticationKeyHex.isEmpty()) {
+			if(authenticationKeyHex.equals("***")) {
+				// Masked placeholder from the UI: keep the stored key
+			} else if(!authenticationKeyHex.isEmpty()) {
 				authenticationKeyHex.replace(F("0x"), F(""));
 				if(authenticationKeyHex.length() == sizeof(meterConfig.authenticationKey) * 2) {
 					fromHex(meterConfig.authenticationKey, authenticationKeyHex, sizeof(meterConfig.authenticationKey));
@@ -1357,7 +1420,6 @@ void AmsWebServer::handleSave() {
 		NtpConfig ntp;
 		config->getNtpConfig(ntp);
 		ntp.enable = true;
-		ntp.dhcp = server.hasArg(F("ntpd")) && server.arg(F("ntpd")) == F("true");
 		strlcpy(ntp.server, server.arg(F("ntph")).c_str(), sizeof(ntp.server));
 		config->setNtpConfig(ntp);
 	}
@@ -1597,7 +1659,8 @@ void AmsWebServer::handleSave() {
 
 	if(server.hasArg(F("r")) && server.arg(F("r")) == F("true")) {
 		if(ps != NULL) {
-			uint8_t count = server.arg(F("rc")).toInt();
+			long rc = server.arg(F("rc")).toInt();
+			uint8_t count = rc < 0 ? 0 : rc > PRICE_CONFIG_MAX ? PRICE_CONFIG_MAX : rc;
 			for(uint8_t i = 0; i < count; i++) {
 				PriceConfig pc;
 				snprintf_P(buf, BUF_SIZE_COMMON, PSTR("rt%d"), i);
@@ -1617,7 +1680,7 @@ void AmsWebServer::handleSave() {
 				char * pch = strtok ((char*) days.c_str(),",");
 				while (pch != NULL && d < 7) {
 					int day = String(pch).toInt();
-					pc.days |= (0x1 << day);
+					if(day >= 0 && day < 7) pc.days |= (0x1 << day);
 					pch = strtok (NULL, ",");
 					d++;
 				}
@@ -1629,7 +1692,7 @@ void AmsWebServer::handleSave() {
 				pch = strtok ((char*) hours.c_str(),",");
 				while (pch != NULL && h < 24) {
 					int hour = String(pch).toInt();
-					pc.hours |= (0x1 << (hour));
+					if(hour >= 0 && hour < 24) pc.hours |= (0x1 << (hour));
 					pch = strtok (NULL, ",");
 					h++;
 				}
@@ -1771,8 +1834,39 @@ void AmsWebServer::firmwareHtml() {
 void AmsWebServer::firmwarePost() {
 	if(!checkSecurity(1))
 		return;
-	
-	if(performRestart) {
+
+	// The response is sent here, after the whole upload has been received, and only once
+	if(firmwareUploadState == FIRMWARE_UPLOAD_DONE) {
+		firmwareUploadState = FIRMWARE_UPLOAD_NONE;
+		server.sendHeader(HEADER_LOCATION,F("/"));
+		server.send(302);
+	} else if(firmwareUploadState == FIRMWARE_UPLOAD_FAILED) {
+		firmwareUploadState = FIRMWARE_UPLOAD_NONE;
+		char message[128];
+		switch(firmwareUploadError) {
+			case FIRMWARE_UPLOAD_ERR_EXTENSION:
+				strcpy_P(message, PSTR("Invalid file extension, select a .bin file"));
+				break;
+			case AMS_UPDATE_ERR_TOO_LARGE:
+				snprintf_P(message, sizeof(message), PSTR("Firmware is too large for this device, it has room for %lu bytes"), (unsigned long) updater->getMaxFirmwareSize());
+				break;
+			case AMS_UPDATE_ERR_ERASE:
+				strcpy_P(message, PSTR("Unable to erase flash"));
+				break;
+			case AMS_UPDATE_ERR_WRITE:
+				strcpy_P(message, PSTR("Unable to write to flash"));
+				break;
+			case AMS_UPDATE_ERR_ACTIVATE:
+				strcpy_P(message, PSTR("Unable to activate new firmware, the file is not valid firmware for this device"));
+				break;
+			default:
+				snprintf_P(message, sizeof(message), PSTR("Firmware upgrade failed (%d)"), firmwareUploadError);
+				break;
+		}
+		snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON, "false", message, "false");
+		server.setContentLength(strlen(buf));
+		server.send(500, MIME_JSON, buf);
+	} else if(performRestart) {
 		server.send(200);
 	} else {
 		server.sendHeader(HEADER_LOCATION,F("/firmware"));
@@ -1780,6 +1874,21 @@ void AmsWebServer::firmwarePost() {
 	}
 }
 
+void AmsWebServer::firmwareUploadFailed(int8_t error) {
+	firmwareUploadState = FIRMWARE_UPLOAD_FAILED;
+	firmwareUploadError = error;
+	// The upload turned the watchdog off; the device keeps running, so turn it back on
+	#if defined(ESP32)
+		esp_task_wdt_init(FIRMWARE_UPLOAD_WDT_TIMEOUT, true);
+		esp_task_wdt_add(NULL);
+	#elif defined(ESP8266)
+		ESP.wdtEnable(FIRMWARE_UPLOAD_WDT_TIMEOUT * 1000);
+	#endif
+	#if defined(AMS_REMOTE_DEBUG)
+	if (debugger->isActive(RemoteDebug::ERROR))
+	#endif
+	debugger->printf_P(PSTR("Firmware upload failed (%d)\n"), error);
+}
 
 void AmsWebServer::firmwareUpload() {
 	if(!checkSecurity(1))
@@ -1787,6 +1896,8 @@ void AmsWebServer::firmwareUpload() {
 
 	HTTPUpload& upload = server.upload();
 	if(upload.status == UPLOAD_FILE_START) {
+		firmwareUploadState = FIRMWARE_UPLOAD_NONE;
+		firmwareUploadError = 0;
         String filename = upload.filename;
 		if(filename.isEmpty()) {
 			#if defined(AMS_REMOTE_DEBUG)
@@ -1796,31 +1907,14 @@ void AmsWebServer::firmwareUpload() {
 			return;
 		}
         if(!filename.endsWith(F(".bin"))) {
-			#if defined(AMS_REMOTE_DEBUG)
-			if (debugger->isActive(RemoteDebug::ERROR))
-			#endif
-			debugger->printf_P(PSTR("Invalid file extension\n"));
-			snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON,
-				"false",
-				"Invalid file extension",
-				"false"
-			);
-			server.setContentLength(strlen(buf));
-			server.send(500, MIME_JSON, buf);
+			firmwareUploadState = FIRMWARE_UPLOAD_FAILED;
+			firmwareUploadError = FIRMWARE_UPLOAD_ERR_EXTENSION;
 			return;
 		}
+		firmwareUploadState = FIRMWARE_UPLOAD_RUNNING;
 		if(!updater->startFirmwareUpload(upload.totalSize, "new")) {
-			#if defined(AMS_REMOTE_DEBUG)
-			if (debugger->isActive(RemoteDebug::ERROR))
-			#endif
-			debugger->printf_P(PSTR("An error has occurred while starting firmware upload\n"));
-			snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON,
-				"false",
-				"Unable to start firmware upgrade",
-				"false"
-			);
-			server.setContentLength(strlen(buf));
-			server.send(500, MIME_JSON, buf);
+			firmwareUploadState = FIRMWARE_UPLOAD_FAILED;
+			firmwareUploadError = updater->getErrorCode();
 			return;
 		}
 		#if defined(ESP32)
@@ -1829,25 +1923,26 @@ void AmsWebServer::firmwareUpload() {
 		#elif defined(ESP8266)
 			ESP.wdtDisable();
 		#endif
+		return;
     }
-	
-	if(upload.currentSize > 0) {
+
+	if(firmwareUploadState != FIRMWARE_UPLOAD_RUNNING) {
+		return; // No upload, or it has already failed: the rest of the file is discarded
+	}
+
+	if(upload.status == UPLOAD_FILE_ABORTED) {
+		updater->abortFirmwareUpload();
+		firmwareUploadFailed(AMS_UPDATE_ERR_ABORTED);
+		return;
+	}
+
+	if(upload.currentSize > 0 && upload.status == UPLOAD_FILE_WRITE) {
 		#if defined(AMS_REMOTE_DEBUG)
 		if (debugger->isActive(RemoteDebug::DEBUG))
 		#endif
 		debugger->printf_P(PSTR("Writing chunk: %lu bytes\n"), upload.currentSize);
 		if(!updater->addFirmwareUploadChunk(upload.buf, upload.currentSize)) {
-			#if defined(AMS_REMOTE_DEBUG)
-			if (debugger->isActive(RemoteDebug::ERROR))
-			#endif
-			debugger->printf_P(PSTR("An error has occurred while writing firmware to flash\n"));
-			snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON,
-				"false",
-				"Unable to write to flash",
-				"false"
-			);
-			server.setContentLength(strlen(buf));
-			server.send(500, MIME_JSON, buf);
+			firmwareUploadFailed(updater->getErrorCode());
 			return;
 		}
     }
@@ -1859,22 +1954,10 @@ void AmsWebServer::firmwareUpload() {
 		debugger->printf_P(PSTR("Upload complete\n"));
 
 		if(updater->completeFirmwareUpload(upload.totalSize)) {
+			firmwareUploadState = FIRMWARE_UPLOAD_DONE;
 			performRestart = true;
-			server.sendHeader(HEADER_LOCATION,F("/"));
-			server.send(302);
 		} else {
-			#if defined(AMS_REMOTE_DEBUG)
-			if (debugger->isActive(RemoteDebug::ERROR))
-			#endif
-			debugger->printf_P(PSTR("An error has occurred while activating new firmware\n"));
-			snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON,
-				"false",
-				"Unable to activate new firmware",
-				"false"
-			);
-			server.setContentLength(strlen(buf));
-			server.send(500, MIME_JSON, buf);
-			return;
+			firmwareUploadFailed(updater->getErrorCode());
 		}
     }
 }
@@ -2147,6 +2230,9 @@ void AmsWebServer::tariffJson() {
 }
 
 void AmsWebServer::realtimeJson() {
+	if(!checkSecurity(2))
+		return;
+
 	if(rtp == NULL) {
 		server.send_P(500, MIME_PLAIN, PSTR("500: Not available"));
 		return;
@@ -2170,6 +2256,10 @@ void AmsWebServer::realtimeJson() {
 	if(size > rtp->getSize()) {
 		size = rtp->getSize();
 	}
+	// The whole response is built in the common buffer, which is 2048 bytes on ESP8266
+	if(size > REALTIME_MAX_REQUEST_SIZE) {
+		size = REALTIME_MAX_REQUEST_SIZE;
+	}
 	if(offset > rtp->getSize()) {
 		offset = rtp->getSize();
 	}
@@ -2177,6 +2267,9 @@ void AmsWebServer::realtimeJson() {
 	uint16_t pos = snprintf_P(buf, BUF_SIZE_COMMON, PSTR("{\"offset\":%d,\"size\":%d,\"total\":%d,\"data\":["), offset, size, rtp->getSize());
 	bool first = true;
 	for(uint16_t i = 0; i < size; i++) {
+		// Keep room for the longest value (",-2147483648") and the closing "]}". snprintf returns the
+		// length it wanted to write, so without this pos could pass the end of the buffer.
+		if(pos + 16 > BUF_SIZE_COMMON) break;
 		pos += snprintf_P(buf+pos, BUF_SIZE_COMMON-pos, PSTR("%s%d"), first ? "" : ",", rtp->getValue(offset+i));
 		first = false;
 		delay(1);
@@ -2360,7 +2453,6 @@ void AmsWebServer::configFileDownload() {
 		NtpConfig ntp;
 		config->getNtpConfig(ntp);
 		server.sendContent(buf, snprintf_P(buf, BUF_SIZE_COMMON, PSTR("ntpEnable %d\n"), ntp.enable ? 1 : 0));
-		server.sendContent(buf, snprintf_P(buf, BUF_SIZE_COMMON, PSTR("ntpDhcp %d\n"), ntp.dhcp ? 1 : 0));
 		server.sendContent(buf, snprintf_P(buf, BUF_SIZE_COMMON, PSTR("ntpTimezone %s\n"), ntp.timezone));
 		server.sendContent(buf, snprintf_P(buf, BUF_SIZE_COMMON, PSTR("ntpServer %s\n"), ntp.server));
 	}
@@ -2409,7 +2501,7 @@ void AmsWebServer::configFileDownload() {
 						default:
 							strcpy_P(direction, PSTR("--"));
 					}
-					char days[3*7] = "";
+					char days[3*7+1] = ""; // "mo,tu,...,su," before the last comma is cut
 					if(p.days == 0x7F) {
 						strcpy_P(days, PSTR("all"));
 					} else {
@@ -2423,7 +2515,7 @@ void AmsWebServer::configFileDownload() {
 						if(strlen(days) > 0) days[strlen(days)-1] = '\0';
 					}
 
-					char hours[3*24] = "";
+					char hours[3*24+1] = ""; // "00,01,...,23," before the last comma is cut
 					if(p.hours == 0xFFFFFF) {
 						strcpy_P(hours, PSTR("all"));
 					} else {
@@ -2657,6 +2749,9 @@ void AmsWebServer::configFileDownload() {
 }
 
 void AmsWebServer::configFilePost() {
+	if(!checkSecurity(1))
+		return;
+
 	snprintf_P(buf, BUF_SIZE_COMMON, RESPONSE_JSON,
 		"true",
 		"",

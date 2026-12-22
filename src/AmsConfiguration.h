@@ -234,7 +234,7 @@ struct HomeAssistantConfig {
 
 struct NtpConfig {
 	bool enable;
-	bool dhcp;
+	bool unused;
 	char server[64];
 	char timezone[32];
 }; // 98
@@ -324,6 +324,7 @@ public:
 
 	bool getNetworkConfig(NetworkConfig&);
 	bool setNetworkConfig(NetworkConfig&);
+	static bool isValidApPsk(const char* psk);
 	void clearNetworkConfig(NetworkConfig&);
 	void clearNetworkConfigIp(NetworkConfig&);
 	bool isNetworkConfigChanged();
